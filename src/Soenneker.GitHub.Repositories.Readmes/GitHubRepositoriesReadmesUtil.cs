@@ -5,7 +5,7 @@ using Soenneker.GitHub.ClientUtil.Abstract;
 using Soenneker.GitHub.Repositories.Readmes.Abstract;
 using System;
 using System.IO;
-using System.Text;
+using Soenneker.Extensions.String;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.GitHub.OpenApiClient;
@@ -24,64 +24,95 @@ public sealed class GitHubRepositoriesReadmesUtil : IGitHubRepositoriesReadmesUt
         _gitHubOpenApiClientUtil = gitHubOpenApiClientUtil;
     }
 
+    private static string EncodeContent(string content)
+    {
+        ArgumentNullException.ThrowIfNull(content, "s");
+        return content.ToBase64();
+    }
+
     public async ValueTask Create(string owner, string name, string commitMessage, string content, string branch = "main", CancellationToken cancellationToken = default)
     {
-        _logger.LogInformation("Creating README.md for GitHub repository ({owner}/{name})...", owner, name);
+        GitHubRepositoriesReadmesLog.Create(_logger, owner, name, null);
 
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
 
         var requestBody = new ReposCreateOrUpdateFileContentsRequest
         {
             Message = commitMessage,
-            Content = Convert.ToBase64String(Encoding.UTF8.GetBytes(content)),
+            Content = EncodeContent(content),
             Branch = branch
         };
 
         await client.Repos[owner][name].Contents["README.md"].PutAsync(requestBody, cancellationToken: cancellationToken).NoSync();
     }
 
-    public async ValueTask Update(string owner, string name, string commitMessage, string content, string branch = "main", CancellationToken cancellationToken = default)
+    public ValueTask Update(string owner, string name, string commitMessage, string content, string branch = "main", CancellationToken cancellationToken = default) =>
+        Write(owner, name, commitMessage, content, branch, false, cancellationToken);
+
+    public ValueTask Upsert(string owner, string name, string commitMessage, string content, string branch = "main", CancellationToken cancellationToken = default) =>
+        Write(owner, name, commitMessage, content, branch, true, cancellationToken);
+
+    private async ValueTask Write(string owner, string name, string commitMessage, string content, string branch, bool upsert,
+        CancellationToken cancellationToken)
     {
-        _logger.LogInformation("Updating README.md for GitHub repository ({owner}/{name})...", owner, name);
+        if (upsert)
+            GitHubRepositoriesReadmesLog.Upsert(_logger, owner, name, null);
 
+        GitHubRepositoriesReadmesLog.Update(_logger, owner, name, null);
         GitHubOpenApiClient client = await _gitHubOpenApiClientUtil.Get(cancellationToken).NoSync();
+        var readme = client.Repos[owner][name].Contents["README.md"];
 
-        // Get the current file to get its SHA
-        ReposGetContent200Response? response = await client.Repos[owner][name].Contents["README.md"].GetAsync(
-            requestConfiguration => requestConfiguration.QueryParameters.Ref = branch,
-            cancellationToken).NoSync();
+        ContentFile? current;
+        try
+        {
+            var response = await readme.GetAsync(config => config.QueryParameters.Ref = branch, cancellationToken).NoSync();
+            current = response?.ContentFile;
+        }
+        catch (BasicError ex) when (upsert && ex.ResponseStatusCode == 404)
+        {
+            current = null;
+        }
+        catch (FileNotFoundException) when (upsert)
+        {
+            current = null;
+        }
 
-        if (response?.ContentFile == null)
+        if (current is null && !upsert)
             throw new FileNotFoundException($"README.md was not found in {owner}/{name} on branch {branch}");
 
         var requestBody = new ReposCreateOrUpdateFileContentsRequest
         {
             Message = commitMessage,
-            Content = Convert.ToBase64String(Encoding.UTF8.GetBytes(content)),
-            Branch = branch,
-            Sha = response.ContentFile.Sha
+            Content = EncodeContent(content),
+            Branch = branch
         };
 
-        await client.Repos[owner][name].Contents["README.md"].PutAsync(requestBody, cancellationToken: cancellationToken);
-    }
+        if (current is not null)
+        {
+            requestBody.Sha = current.Sha;
+            try
+            {
+                await readme.PutAsync(requestBody, cancellationToken: cancellationToken).NoSync();
+                return;
+            }
+            catch (BasicError ex) when (upsert && ex.ResponseStatusCode == 404)
+            {
+                // The file disappeared between the lookup and the update.
+            }
+            catch (FileNotFoundException) when (upsert)
+            {
+            }
 
-    public async ValueTask Upsert(string owner, string name, string commitMessage, string content, string branch = "main", CancellationToken cancellationToken = default)
-    {
-        _logger.LogInformation("Upserting README.md for GitHub repository ({owner}/{name})...", owner, name);
+            requestBody = new ReposCreateOrUpdateFileContentsRequest
+            {
+                Message = commitMessage,
+                Content = requestBody.Content,
+                Branch = branch
+            };
+        }
 
-        try
-        {
-            await Update(owner, name, commitMessage, content, branch, cancellationToken).NoSync();
-        }
-        catch (BasicError ex) when (ex.ResponseStatusCode == 404)
-        {
-            _logger.LogInformation("Existing README.md was not found, creating new one...");
-            await Create(owner, name, commitMessage, content, branch, cancellationToken).NoSync();
-        }
-        catch (FileNotFoundException)
-        {
-            _logger.LogInformation("Existing README.md was not found, creating new one...");
-            await Create(owner, name, commitMessage, content, branch, cancellationToken).NoSync();
-        }
+        _logger.LogInformation("Existing README.md was not found, creating new one...");
+        GitHubRepositoriesReadmesLog.Create(_logger, owner, name, null);
+        await readme.PutAsync(requestBody, cancellationToken: cancellationToken).NoSync();
     }
 }
